@@ -316,13 +316,12 @@ billingRouter.post('/billing/orders/:orderId/approve', (req, res) => {
 
   if (isQuota) {
     const addedQuota = Number(pkg.quota) || 100;
-    const curQuota = Number(client.trial_quota) || 0;
-    const curUsed = Number(client.trial_used) || 0;
-    const newQuota = curQuota + addedQuota;
+    const currentRemaining = Math.max(0, (Number(client.trial_quota) || 0) - (Number(client.trial_used) || 0));
+    const newQuota = currentRemaining + addedQuota;
     action = `Perpanjangan kuota transaksi manual (${formatRupiah(amount)}) - ${pkg.name}`;
 
     transaction(() => {
-      q.setClientTrial.run({ id: client.id, trial_quota: newQuota, trial_used: curUsed, now });
+      q.setClientTrial.run({ id: client.id, trial_quota: newQuota, trial_used: 0, now });
       if (!expiresAt || expiresAt < todayStr()) {
         expiresAt = addDays(todayStr(), 365);
       }
@@ -393,18 +392,30 @@ billingRouter.post('/billing/orders/:orderId/approve', (req, res) => {
   broadcastChange('clients', { text: `Tagihan ${client.name} disetujui lunas (${pkg.name})` });
   broadcastChange('billing', { silent: true });
   const enriched = enrich(updated);
+  const isAllowed = ['active', 'expiring', 'trial'].includes(enriched.status);
   notifyClientMachine(client.machine_id, 'renew', {
     product: client.product,
     status: enriched.status,
-    allowed: enriched.allowed,
+    allowed: isAllowed,
     package: pkg.name,
     package_type: isQuota ? 'quota' : 'days',
+    quota: isQuota ? Number(pkg.quota) : 0,
     added_quota: isQuota ? Number(pkg.quota) : 0,
     amount,
     expires_at: expiresAt,
     days_left: enriched.days_left,
     debt_days: enriched.days_left < 0 ? Math.abs(enriched.days_left) : 0,
     unique_code: enriched.unique_code,
+    trial_quota: enriched.trial_quota || 0,
+    trial_used: enriched.trial_used || 0,
+    trial_remaining: enriched.trial_remaining || 0,
+    last_payment: {
+      action,
+      amount,
+      package_name: pkg.label || pkg.name,
+      created_at: now,
+      expires_at: expiresAt,
+    },
     trial: {
       enabled: (enriched.trial_quota || 0) > 0,
       quota: enriched.trial_quota || 0,

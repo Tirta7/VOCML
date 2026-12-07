@@ -169,7 +169,9 @@ webhookRouter.post('/phone-notification', (req, res) => {
     });
   }
 
-  // 1. Cek apakah ada antrean tagihan AKTIF (billing_orders status = 'PENDING') yang menunggu nominal ini
+  const settings = getSettings();
+  const allClients = q.allClients.all().map(enrich);
+  let targetClient = null;
   let pendingOrder = null;
   try {
     pendingOrder = q.findPendingOrderByAmount.get(amount);
@@ -177,21 +179,41 @@ webhookRouter.post('/phone-notification', (req, res) => {
     console.error('[webhook] findPendingOrderByAmount error:', err.message);
   }
 
-  const settings = getSettings();
-  const allClients = q.allClients.all().map(enrich);
-  let targetClient = null;
+  // PRIORITAS 1: Cocokkan nominal terhadap SEMUA paket aktif (quota maupun days) menggunakan unique_code aktif saat ini,
+  // TANPA mempedulikan status client ('active' sekalipun), sisa kuota (trial_remaining > 0), ataupun usia unique_code.
+  const clientsWithCode = allClients.filter((c) => Number(c.unique_code) >= 100 && Number(c.unique_code) <= 999);
+  const prioritizedClients = [
+    ...clientsWithCode.filter((c) => ['locked', 'expired', 'expiring', 'pending', 'trial'].includes(c.status)),
+    ...clientsWithCode.filter((c) => c.status === 'active'),
+  ];
 
-  if (pendingOrder) {
+  for (const c of prioritizedClients) {
+    try {
+      const pkgs = getClientPackages(c, settings);
+      if (pkgs.some((p) => Number(p.amount) === amount || Number(p.final_amount) === amount)) {
+        targetClient = c;
+        break;
+      }
+      const reqAmount = effectiveAmount(c, settings);
+      if (reqAmount > 0 && reqAmount === amount) {
+        targetClient = c;
+        break;
+      }
+    } catch {}
+  }
+
+  // PRIORITAS 1b: Jika belum cocok, cek antrean tagihan AKTIF (billing_orders status = 'PENDING') yang menunggu nominal ini
+  if (!targetClient && pendingOrder) {
     targetClient = allClients.find((c) => c.machine_id === pendingOrder.machine_id && c.product === pendingOrder.product) ||
                    allClients.find((c) => c.id === pendingOrder.client_id);
   }
 
-  // 2. Cek kecocokan nominal dengan paket aktif client yang sedang membutuhkan perpanjangan
+  // PRIORITAS 1c: Cek kecocokan paket pada client butuh perpanjangan yang belum punya unique_code
   if (!targetClient) {
-    const needyClients = allClients.filter((c) =>
-      ['locked', 'expired', 'expiring', 'pending', 'trial'].includes(c.status)
+    const needyWithoutCode = allClients.filter(
+      (c) => ['locked', 'expired', 'expiring', 'pending', 'trial'].includes(c.status) && !(Number(c.unique_code) >= 100 && Number(c.unique_code) <= 999)
     );
-    for (const c of needyClients) {
+    for (const c of needyWithoutCode) {
       try {
         const pkgs = getClientPackages(c, settings);
         if (pkgs.some((p) => Number(p.amount) === amount || Number(p.final_amount) === amount)) {
@@ -202,7 +224,7 @@ webhookRouter.post('/phone-notification', (req, res) => {
     }
   }
 
-  // 3. Cek apakah ada kecocokan 3-digit kode unik client AKTIF SAAT INI (amount % 1000)
+  // PRIORITAS 1d: Cek apakah ada kecocokan 3-digit kode unik client AKTIF SAAT INI (amount % 1000)
   if (!targetClient) {
     const code = amount % 1000;
     if (code >= 100 && code <= 999) {
@@ -210,6 +232,11 @@ webhookRouter.post('/phone-notification', (req, res) => {
         allClients.find((c) => Number(c.unique_code) === code && ['locked', 'expired', 'expiring', 'pending', 'trial'].includes(c.status)) ||
         allClients.find((c) => Number(c.unique_code) === code);
     }
+  }
+
+  // Pastikan pendingOrder hanya ditandai PAID jika memang milik targetClient
+  if (pendingOrder && targetClient && pendingOrder.client_id !== targetClient.id && pendingOrder.machine_id !== targetClient.machine_id) {
+    pendingOrder = null;
   }
 
   // 4. Jika client pernah membayar nominal ini di masa lalu dan saat ini client tersebut sedang terkunci/expired:
@@ -294,13 +321,13 @@ webhookRouter.post('/phone-notification', (req, res) => {
 
     if (isQuota) {
       const addedQuota = Number(pkg.quota) || 100;
-      const curQuota = Number(client.trial_quota) || 0;
-      const curUsed = Number(client.trial_used) || 0;
-      const newQuota = curQuota + addedQuota;
+      const currentRemaining = Math.max(0, (Number(client.trial_quota) || 0) - (Number(client.trial_used) || 0));
+      const newQuota = currentRemaining + addedQuota;
       action = `Perpanjangan kuota via QRIS (Rp${amount.toLocaleString('id-ID')}) - ${pkg.name}`;
 
       transaction(() => {
-        q.setClientTrial.run({ id: client.id, trial_quota: newQuota, trial_used: curUsed, now });
+        // Reset siklus pemakaian: trial_used = 0, trial_quota = sisa sebelumnya + paket baru
+        q.setClientTrial.run({ id: client.id, trial_quota: newQuota, trial_used: 0, now });
         if (!expiresAt || expiresAt < todayStr()) {
           expiresAt = addDays(todayStr(), 365);
         }
@@ -317,6 +344,15 @@ webhookRouter.post('/phone-notification', (req, res) => {
         q.clearBillingAmount.run({ id: client.id, now });
         if (pendingOrder) {
           q.markOrderPaid.run({ id: pendingOrder.id, now });
+        } else {
+          const ord = q.insertBillingOrder.run({
+            client_id: client.id,
+            machine_id: client.machine_id,
+            product: client.product,
+            amount,
+            now,
+          });
+          q.markOrderPaid.run({ id: Number(ord.lastInsertRowid), now });
         }
         q.cancelPendingOrdersForClient.run({ client_id: client.id, now });
         getOrAssignClientUniqueCode(client, { rotate: true });
@@ -329,7 +365,7 @@ webhookRouter.post('/phone-notification', (req, res) => {
           license_key: licenseKey,
           expires_before: client.expires_at,
           expires_at: expiresAt,
-          note: `Auto-verified dari notifikasi HP (${appName}) [+${addedQuota.toLocaleString('id-ID')} Sesi]`,
+          note: `Auto-verified dari notifikasi HP (${appName}) [+${addedQuota.toLocaleString('id-ID')} Sesi, total ${newQuota.toLocaleString('id-ID')} Sesi]`,
           now,
         });
       });
@@ -354,6 +390,15 @@ webhookRouter.post('/phone-notification', (req, res) => {
         q.clearBillingAmount.run({ id: client.id, now });
         if (pendingOrder) {
           q.markOrderPaid.run({ id: pendingOrder.id, now });
+        } else {
+          const ord = q.insertBillingOrder.run({
+            client_id: client.id,
+            machine_id: client.machine_id,
+            product: client.product,
+            amount,
+            now,
+          });
+          q.markOrderPaid.run({ id: Number(ord.lastInsertRowid), now });
         }
         // Hanguskan semua order PENDING lama milik client ini dan rotasi unique_code ke angka 3-digit baru
         // agar QRIS lama yang baru saja dibayar TIDAK BISA dipakai ulang (1x pakai per transaksi)
@@ -376,6 +421,7 @@ webhookRouter.post('/phone-notification', (req, res) => {
 
     const updated = q.clientById.get(client.id);
     const enriched = enrich(updated);
+    const isAllowed = ['active', 'expiring', 'trial'].includes(enriched.status);
     logActivity('renew', `[AUTO-QRIS] ${action} untuk ${client.name} (${client.machine_id})`, updated);
 
     // Siarkan realtime update ke dashboard admin & client
@@ -384,15 +430,26 @@ webhookRouter.post('/phone-notification', (req, res) => {
     notifyClientMachine(client.machine_id, 'renew', {
       product: client.product,
       status: enriched.status,
-      allowed: enriched.allowed,
+      allowed: isAllowed,
       package: pkg.name,
       package_type: isQuota ? 'quota' : 'days',
+      quota: isQuota ? Number(pkg.quota) : 0,
       added_quota: isQuota ? Number(pkg.quota) : 0,
       amount,
       expires_at: expiresAt,
       days_left: enriched.days_left,
       debt_days: enriched.days_left < 0 ? Math.abs(enriched.days_left) : 0,
       unique_code: enriched.unique_code,
+      trial_quota: enriched.trial_quota || 0,
+      trial_used: enriched.trial_used || 0,
+      trial_remaining: enriched.trial_remaining || 0,
+      last_payment: {
+        action,
+        amount,
+        package_name: pkg.label || pkg.name,
+        created_at: now,
+        expires_at: expiresAt,
+      },
       trial: {
         enabled: (enriched.trial_quota || 0) > 0,
         quota: enriched.trial_quota || 0,

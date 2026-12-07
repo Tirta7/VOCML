@@ -230,8 +230,8 @@ export const q = {
     WHERE id = :id`),
   consumeClientTrial: db.prepare(`
     UPDATE clients
-    SET trial_used = trial_used + 1,
-        trial_remaining = MAX(0, trial_quota - (trial_used + 1)),
+    SET trial_used = trial_used + :count,
+        trial_remaining = MAX(0, trial_quota - (trial_used + :count)),
         updated_at = :now
     WHERE id = :id`),
   updateTrialQuotaForProduct: db.prepare(`

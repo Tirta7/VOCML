@@ -11,7 +11,7 @@ import { config, PRODUCTS } from '../config.js';
 import { q, enrich, logActivity, transaction } from '../db.js';
 import { createLicenseKey, normalizeMid, publicKeyPem, signToken, verifyLicenseKey } from '../license.js';
 import { addDays, todayStr, nowIso } from '../dates.js';
-import { getSettings, effectiveAmount, billingFor, qrPng, getOrAssignClientUniqueCode } from '../billing.js';
+import { getSettings, effectiveAmount, billingFor, qrPng, getOrAssignClientUniqueCode, isQuotaClient } from '../billing.js';
 import { broadcastChange } from '../realtime.js';
 
 export const clientRouter = express.Router();
@@ -287,7 +287,7 @@ clientRouter.post('/activate', (req, res) => {
   res.json(statusResponse(q.clientById.get(c.id), req));
 });
 
-// ---------- Konsumsi Kuota Gratis Trial (misal 1x kirim pesan rahasia) ----------
+// ---------- Konsumsi Kuota Sesi / Trial (misal 1x mulai sewa meja / transaksi) ----------
 clientRouter.post('/trial/consume', (req, res) => {
   const { machineId, product, error } = readIdentity(req.body || {});
   if (error) return res.status(400).json({ error });
@@ -295,18 +295,6 @@ clientRouter.post('/trial/consume', (req, res) => {
   if (!row) return res.status(404).json({ error: 'Client tidak ditemukan' });
   const c = enrich(row);
   touch(c, req);
-
-  // Jika lisensi sudah aktif / langganan berbayar, langsung izinkan tanpa memotong kuota trial
-  if (c.status === 'active' || c.status === 'expiring') {
-    return res.json({
-      ok: true,
-      allowed: true,
-      status: c.status,
-      is_license_active: true,
-      message: 'Lisensi akun aktif penuh',
-      trial: { enabled: (c.trial_quota || 0) > 0, quota: c.trial_quota, used: c.trial_used, remaining: c.trial_remaining },
-    });
-  }
 
   if (c.locked) {
     return res.status(403).json({
@@ -318,39 +306,66 @@ clientRouter.post('/trial/consume', (req, res) => {
     });
   }
 
-  if ((c.trial_quota || 0) <= 0) {
+  const count = Math.max(1, Math.min(1000, Math.floor(Number(req.body?.count) || 1)));
+  const hasQuota = (c.trial_quota || 0) > 0;
+  const isTimeActive = c.status === 'active' || c.status === 'expiring';
+
+  // Jika client tidak memiliki kuota aktif (murni langganan durasi hari) dan lisensi aktif, langsung izinkan
+  if (!hasQuota && isTimeActive) {
+    return res.json({
+      ok: true,
+      allowed: true,
+      status: c.status,
+      is_license_active: true,
+      message: 'Lisensi akun aktif penuh',
+      trial: { enabled: false, quota: 0, used: 0, remaining: 0 },
+    });
+  }
+
+  if (!hasQuota) {
     return res.status(403).json({
       ok: false,
       allowed: false,
       status: c.status,
-      error: 'Akun Anda tidak memiliki kuota gratis trial. Silakan aktifkan lisensi.',
+      error: 'Akun Anda tidak memiliki kuota sesi/trial. Silakan aktifkan lisensi.',
       trial: { enabled: false, quota: 0, used: 0, remaining: 0 },
     });
   }
 
   if (c.trial_used >= c.trial_quota) {
+    // Jika akun non-kuota (time-based) yang trial lamanya sudah habis tapi kini sudah berlangganan paket hari aktif
+    if (isTimeActive && !isQuotaClient(c)) {
+      return res.json({
+        ok: true,
+        allowed: true,
+        status: c.status,
+        is_license_active: true,
+        message: 'Lisensi akun aktif penuh',
+        trial: { enabled: true, quota: c.trial_quota, used: c.trial_used, remaining: 0 },
+      });
+    }
     return res.status(403).json({
       ok: false,
       allowed: false,
       status: 'expired',
-      error: `Kuota gratis trial Anda telah habis (${c.trial_used}/${c.trial_quota}). Silakan lakukan perpanjangan lisensi.`,
+      error: `Kuota sesi/trial Anda telah habis (${c.trial_used}/${c.trial_quota}). Silakan lakukan top-up kuota atau perpanjangan lisensi.`,
       trial: { enabled: true, quota: c.trial_quota, used: c.trial_used, remaining: 0 },
     });
   }
 
-  // Konsumsi 1x kuota trial
+  // Tetap potong kuota (trial_used += count) walaupun status === 'active' agar dashboard VOC ML sinkron 100%
   const now = nowIso();
-  q.consumeClientTrial.run({ id: c.id, now });
+  q.consumeClientTrial.run({ id: c.id, count, now });
   const updated = enrich(q.clientById.get(c.id));
   const remaining = updated.trial_remaining;
-  logActivity('trial', `Client memakai 1 kuota trial (sisa ${remaining}/${updated.trial_quota})`, updated);
-  broadcastChange('clients', { text: `${updated.name} memakai 1 kuota trial` });
+  logActivity('trial', `Client memakai ${count} kuota sesi (terpakai ${updated.trial_used}/${updated.trial_quota}, sisa ${remaining})`, updated);
+  broadcastChange('clients', { text: `${updated.name} memakai ${count} kuota sesi (sisa ${remaining})` });
 
   res.json({
     ok: true,
     allowed: true,
     status: updated.status,
-    message: `Kuota trial berhasil digunakan. Sisa kuota: ${remaining} kali lagi.`,
+    message: `Kuota sesi berhasil digunakan. Sisa kuota: ${remaining} kali lagi.`,
     trial: {
       enabled: true,
       quota: updated.trial_quota,
